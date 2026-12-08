@@ -162,3 +162,5 @@ This project merges what used to be two separate repositories (`solarindex-ha` i
 ## Support
 
 SolarForecast is free and stays free. If it is useful to you and you would like to support the project, I'd appreciate a coffee: [paypal.me/itrend24](https://www.paypal.me/itrend24)
+
+More from the same author: [iTrend Player](https://player.itrend24.de/en/?utm_source=github&utm_medium=readme&utm_campaign=solarforecast), an IPTV player for Fire TV and Android TV, also with a Home Assistant integration.

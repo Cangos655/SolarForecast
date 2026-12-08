@@ -37,6 +37,9 @@ from .weather_api import search_location
 
 _LOGGER = logging.getLogger(__name__)
 
+# Units the recorder can convert to kWh (issue #3: Fronius reports Wh)
+ENERGY_UNITS = {"Wh", "kWh", "MWh"}
+
 
 async def _get_energy_dashboard_solar_sensors(hass: HomeAssistant) -> list[str]:
     """Return entity_ids configured as solar production sources in the HA Energy Dashboard."""
@@ -90,7 +93,7 @@ async def _get_energy_sensors(hass: HomeAssistant) -> dict[str, str]:
         unit = state.attributes.get("unit_of_measurement", "")
 
         if device_class == SensorDeviceClass.ENERGY or (
-            state_class in ("total", "total_increasing") and "kWh" in unit
+            state_class in ("total", "total_increasing") and unit in ENERGY_UNITS
         ):
             sensors[entity_id] = _label(entity_id, state)
 

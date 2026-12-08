@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -60,11 +61,18 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_history"
 HOURLY_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_hourly"
-# Learned hours keep global, direct and diffuse irradiance (format 2), so any
+# Learned hours keep global, direct and diffuse irradiance, so any
 # orientation can be computed from them without fetching again.
-HOURLY_FORMAT = 2
+# Format 3: energy always in kWh and the yield sensor stored with the hours.
+# Up to 1.1.0 a sensor in Wh or MWh was stored unconverted (issue #3), so
+# format 2 hours are learned again from the recorder.
+HOURLY_FORMAT = 3
 # Frozen hours and the morning forecast, saved every update (small)
 LIVE_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_live"
+
+# Recorder statistics are always requested in kWh: Home Assistant converts
+# sensors that report Wh or MWh (issue #3).
+STATISTICS_UNITS = {"energy": UnitOfEnergy.KILO_WATT_HOUR}
 
 # Bump this when the date attribution logic changes to force a clean retrain
 CURRENT_DATA_VERSION = 5
@@ -227,9 +235,14 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
     async def _load_hourly(self) -> None:
         stored = await self._hourly_store.async_load()
-        if not stored or stored.get("format") != HOURLY_FORMAT:
-            # New install, or hours stored by 1.1.0b1 (irradiance of one
-            # orientation only): learn again from the recorder.
+        if (
+            not stored
+            or stored.get("format") != HOURLY_FORMAT
+            or stored.get("sensor") != self._solar_sensor
+        ):
+            # New install, hours stored by an older format (1.1.0b1: one
+            # irradiance value; up to 1.1.0: energy in the sensor's unit), or
+            # another yield sensor chosen: learn again from the recorder.
             self._samples = []
             return
         self._samples = [
@@ -265,6 +278,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         detected = self._detected_orientation
         await self._hourly_store.async_save({
             "format": HOURLY_FORMAT,
+            "sensor": self._solar_sensor,
             "samples": [
                 [s.start, round(s.energy_kwh, 4), *(round(v, 1) for v in s.irradiance)]
                 for s in self._samples
@@ -291,7 +305,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 end_time,
                 {self._solar_sensor},
                 "day",
-                {},
+                STATISTICS_UNITS,
                 {"sum"},
             )
         except Exception as exc:
@@ -361,7 +375,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 end,
                 {self._solar_sensor},
                 "hour",
-                None,
+                STATISTICS_UNITS,
                 {"change"},
             )
         except Exception as exc:  # noqa: BLE001

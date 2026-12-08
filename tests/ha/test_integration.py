@@ -227,6 +227,97 @@ async def test_hourly_learning_from_recorder(recorder_mock, enable_custom_integr
     assert coordinator._detected_on == dt_util.now().date()
 
 
+@pytest.mark.parametrize(("unit", "scale"), [("Wh", 1000.0), ("kWh", 1.0), ("MWh", 0.001)])
+async def test_energy_unit_of_yield_sensor(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, unit, scale):
+    """Issue #3: a yield sensor in Wh or MWh is read as kWh (hours and days)."""
+    from homeassistant.components.recorder.models import StatisticMeanType, StatisticMetaData
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    now = dt_util.utcnow()
+    midnight = now.astimezone(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
+    start_day = midnight - timedelta(days=3)
+
+    # 3 days, 1 kWh per hour from 08 to 16 local, stored in the sensor's unit
+    rows, total = [], 0.0
+    t = start_day
+    while t < midnight:
+        if 8 <= t.hour < 16:
+            total += 1.0
+        rows.append({"start": t.astimezone(timezone.utc), "state": total * scale, "sum": total * scale})
+        t += timedelta(hours=1)
+    metadata = StatisticMetaData(
+        has_sum=True, mean_type=StatisticMeanType.NONE, name=None, source="recorder",
+        statistic_id="sensor.pv", unit_of_measurement=unit, unit_class="energy",
+    )
+    async_import_statistics(hass, metadata, rows)
+    await async_wait_recording_done(hass)
+
+    hist_times = [int(r["start"].timestamp()) + 3600 for r in rows]
+    hist_vals = [300 if 8 <= r["start"].astimezone(BERLIN).hour < 16 else 0 for r in rows]
+    aioclient_mock.get(
+        "https://historical-forecast-api.open-meteo.com/v1/forecast",
+        json={"hourly": {
+            "time": hist_times,
+            "shortwave_radiation": hist_vals,
+            "direct_normal_irradiance": [v * 2 for v in hist_vals],
+            "diffuse_radiation": [v / 3 for v in hist_vals],
+        }},
+    )
+    aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())
+    aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": {"time": []}})
+    hass.states.async_set(
+        "sensor.pv", str(total * scale), {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": unit}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert len(coordinator._samples) == 3 * 8
+    for sample in coordinator._samples:
+        assert sample.energy_kwh == pytest.approx(1.0)
+
+    daily = await coordinator._get_daily_solar_yields()
+    assert daily
+    assert all(v == pytest.approx(8.0) for v in daily.values()), daily
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        # Up to 1.1.0: no sensor, energy in the sensor's own unit (here Wh)
+        {"format": 2, "samples": [[1792476000, 120.0, 50.0, 80.0, 20.0]], "detected": None, "detected_on": None},
+        # Current format, but learned from another yield sensor
+        {"format": 3, "sensor": "sensor.other", "samples": [[1792476000, 0.12, 50.0, 80.0, 20.0]], "detected": None, "detected_on": None},
+    ],
+)
+async def test_hourly_store_of_old_format_or_other_sensor_is_relearned(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, hass_storage, stored):
+    """Hours that may be in Wh, or come from another sensor, are learned again."""
+    aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())
+    aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": {"time": []}})
+    aioclient_mock.get("https://historical-forecast-api.open-meteo.com/v1/forecast", json={"hourly": {}})
+    hass.states.async_set(
+        "sensor.pv", "100", {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": "kWh"}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    hass_storage[f"{DOMAIN}_{entry.entry_id}_hourly"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}_{entry.entry_id}_hourly", "data": stored,
+    }
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN][entry.entry_id]._samples == []
+
+
 async def test_old_hourly_store_is_relearned(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, hass_storage):
     """Hours stored by 1.1.0b1 (one irradiance value) are dropped and learned again."""
     aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())

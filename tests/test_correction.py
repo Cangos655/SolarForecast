@@ -51,7 +51,7 @@ def entry(day, radiation, forecast_radiation=None, forecast_bucket="overcast", b
     return e
 
 
-# Grey days of December 2026 (Cologne): measured vs. morning forecast, MJ/m²
+# Grey days of a test system, December 2026: measured vs. morning forecast, MJ/m²
 GREY_DAYS = [
     entry(8, 1.08, 0.49), entry(9, 0.87, 0.26), entry(10, 0.63, 0.20),
     entry(12, 1.05, 1.02), entry(13, 1.94, 0.76), entry(14, 0.58, 0.29),

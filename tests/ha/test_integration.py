@@ -411,3 +411,87 @@ async def test_started_hours_frozen_and_morning_kept(recorder_mock, enable_custo
     assert morning.attributes["state_class"] == "measurement"
     current = [s for e, s in states.items() if e.endswith("energy_current_hour")][0]
     assert float(current.state) == pytest.approx(round(first[hour[10]], 3))
+
+
+async def test_radiation_correction_and_accuracy(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock):
+    """Grey days measured brighter than forecast raise the grey-day forecast."""
+    from homeassistant.components.recorder.models import StatisticMeanType, StatisticMetaData
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    from custom_components.solarforecast.ml_engine import calculate_expected_yield
+
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    now = dt_util.utcnow()
+    midnight = now.astimezone(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    # 8 days, 1 kWh per hour from 08 to 16 local
+    rows, total = [], 0.0
+    t = midnight - timedelta(days=8)
+    while t < midnight:
+        if 8 <= t.hour < 16:
+            total += 1.0
+        rows.append({"start": t.astimezone(timezone.utc), "state": total, "sum": total})
+        t += timedelta(hours=1)
+    metadata = StatisticMetaData(
+        has_sum=True, mean_type=StatisticMeanType.NONE, name=None, source="recorder",
+        statistic_id="sensor.pv", unit_of_measurement="kWh", unit_class="energy",
+    )
+    async_import_statistics(hass, metadata, rows)
+    await async_wait_recording_done(hass)
+
+    dates = [(midnight - timedelta(days=i)).date().isoformat() for i in range(12, -1, -1)]
+
+    def daily(radiation):
+        n = len(dates)
+        return {
+            "time": dates,
+            "weather_code": [3] * n,
+            "shortwave_radiation_sum": [radiation] * n,
+            "temperature_2m_max": [8] * n,
+            "temperature_2m_min": [4] * n,
+            "sunshine_duration": [0] * n,      # grey: overcast bucket
+            "daylight_duration": [28000] * n,
+            "sunrise": [f"{d}T08:30" for d in dates],
+            "sunset": [f"{d}T16:30" for d in dates],
+        }
+
+    # Measured 4 MJ/m², forecast was 2 MJ/m²: ratio 2
+    aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": daily(4.0)})
+    aioclient_mock.get(
+        "https://historical-forecast-api.open-meteo.com/v1/forecast",
+        json={"hourly": {}, "daily": daily(2.0)},
+    )
+    payload = _forecast_payload()
+    payload["daily"]["sunshine_duration"] = [0] * 9
+    aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=payload)
+    hass.states.async_set(
+        "sensor.pv", str(total), {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": "kWh"}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    real = [e for e in coordinator.history if not e.get("is_auto_fill")]
+    assert len(real) >= 5
+    for e in real:
+        assert e["forecast_radiation"] == 2.0
+        assert e["forecast_bucket"] == "overcast"
+    assert coordinator.data["radiation_correction"] == {"sunny": 1.0, "mixed": 1.0, "overcast": 2.0}
+
+    today = coordinator.data["forecasts"][0]
+    uncorrected = calculate_expected_yield(today, coordinator.history)
+    assert today["expected_kwh"] == pytest.approx(2 * uncorrected, abs=0.02)
+
+    # No morning forecast of a finished day yet: accuracy unknown
+    states = {s.entity_id: s for s in hass.states.async_all("sensor")}
+    accuracy = [s for e, s in states.items() if e.endswith("model_accuracy")][0]
+    assert accuracy.state == "unknown"
+    assert accuracy.attributes["radiation_correction"]["overcast"] == 2.0
+    assert accuracy.attributes["days_compared"] == 0
+    assert accuracy.attributes["training_completeness"] > 0

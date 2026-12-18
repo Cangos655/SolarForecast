@@ -151,7 +151,10 @@ class SolarForecastForecastSensor(SolarForecastBaseSensor):
 # ---------------------------------------------------------------------------
 
 class SolarForecastAccuracySensor(SolarForecastBaseSensor):
-    """Model training accuracy in percent."""
+    """Real forecast accuracy in percent: morning forecast vs. yield.
+
+    Unknown until a few days with both values are known (correction.py).
+    """
 
     def __init__(self, coordinator: SolarForecastCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry, "model_accuracy", "Solar Forecast Model Accuracy")
@@ -162,6 +165,18 @@ class SolarForecastAccuracySensor(SolarForecastBaseSensor):
     @property
     def native_value(self) -> float | None:
         return (self.coordinator.data or {}).get("model_accuracy")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data or {}
+        accuracy = data.get("accuracy") or {}
+        return {
+            "days_compared": accuracy.get("days", 0),
+            "bias_percent": accuracy.get("bias_pct"),
+            "mean_deviation_kwh": accuracy.get("mean_abs_kwh"),
+            "radiation_correction": data.get("radiation_correction", {}),
+            "training_completeness": data.get("training_completeness"),
+        }
 
 
 class SolarForecastTrainingCountSensor(SolarForecastBaseSensor):

@@ -60,6 +60,16 @@ ARCHIVE_LOOKBACK_DAYS = 30
 MIN_YIELD_KWH = 0.5   # Minimum daily yield to accept as a valid training entry
 MAX_OPTICAL_INDEX = 4.0  # Physical sanity limit – values above this indicate a wrong sensor
 
+# Radiation correction (correction.py): measured / forecast radiation per bucket
+RATIO_MIN_DAYS = 5          # fewer days in a bucket: no correction (1.0)
+RATIO_MAX_DAYS = 20         # newest days per bucket that count
+RATIO_LIMITS = (0.5, 2.5)   # clamp, protects against odd weather data
+FORECAST_LOG_DAYS = 60      # logged morning forecasts kept
+
+# Forecast accuracy (correction.py): morning forecast vs. real yield
+ACCURACY_MIN_DAYS = 3       # fewer days: accuracy unknown
+ACCURACY_MAX_DAYS = 30      # newest days that count
+
 # Unique ID suffixes of the daily forecast sensors
 FORECAST_DAY_LABELS = [
     "today",

@@ -77,7 +77,7 @@ The entity IDs start with your location name, e.g. `sensor.home_solar_forecast_t
 | `…_solar_forecast_today` | kWh | Forecasted yield today |
 | `…_solar_forecast_tomorrow` | kWh | Forecasted yield tomorrow |
 | `…_solar_forecast_day_3` … `_day_8` | kWh | Days +2 to +7 |
-| `…_solar_forecast_model_accuracy` | % | Training completeness, not forecast error: real training days of 30, plus a bonus once sunny, mixed and overcast days are all known (see below) |
+| `…_solar_forecast_model_accuracy` | % | Real forecast accuracy: each morning's forecast compared with the day's real yield, over the last 30 days. Unknown for the first 3 days. Attributes: `days_compared`, `bias_percent` (positive: forecast too high), `mean_deviation_kwh`, `radiation_correction`, `training_completeness` (see below) |
 | `…_solar_forecast_training_count` | — | Number of real training data points |
 | `…_solar_forecast_today_condition` | — | Weather bucket: sunny / mixed / overcast |
 | `…_solar_forecast_power_now` | W | Expected power right now. Attributes show the orientation in use (`orientation_source`, `tilt`, `azimuth`) |
@@ -136,7 +136,9 @@ Newer data is weighted 10× more than older data (linear weighting from 10 down 
 
 **Temperature compensation** accounts for panel efficiency loss: cells typically run ~10°C warmer than air temperature, losing ~0.4% efficiency per degree above 25°C (STC reference).
 
-**Model accuracy** reflects training completeness, not prediction error: up to 90% from the number of real training days (of a 30-day cap), plus up to +10% bonus once all three weather buckets have real data.
+**Radiation correction** (since 1.2.0): weather models often get grey days wrong. Under thick cloud the forecast radiation can be half of what is measured later, and the forecast follows it. For every trained day the radiation that was forecast is kept next to the measured one; per weather bucket the integration learns the ratio *measured ÷ forecast* and corrects the forecast radiation with it (newer days count more, limited to 0.5–2.5). A bucket with fewer than 5 such days is not corrected. The forecast of a day is taken from the morning forecast the integration logged; days from before the update get the stored forecast of Open-Meteo's Historical Forecast API once. The ratios in use are shown in the `radiation_correction` attribute of *Model accuracy*.
+
+**Model accuracy** (since 1.2.0) is the real forecast error: every morning the day's forecast total is logged, and once the day is over it is compared with the real yield: `accuracy = 100 % × (1 − Σ|forecast − yield| ÷ Σ yield)` over the last 30 days. Days below 0.5 kWh are left out. It stays unknown until 3 days are compared. The former value, training completeness (up to 90% from the number of real training days of a 30-day cap, plus up to +10% once all three weather buckets have real data), is now the attribute `training_completeness`.
 
 ## How the Hourly Forecast Works
 
@@ -148,7 +150,7 @@ Newer data is weighted 10× more than older data (linear weighting from 10 down 
 3. The learned shape spreads each day's forecast total over its hours.
 4. **Honest past:** the forecast is updated every hour, but an hour that has begun keeps the value it was forecast with before it began. The Energy Dashboard therefore shows how good the forecast really was, not a curve redrawn afterwards. The daily sensors always show the newest forecast for the whole day, so during the day they can differ from the sum of the hours.
 
-**Learn from date** (options): yields before this date are ignored – useful after shade was removed or the system was extended. Daily training days before this date are removed for good, so *Model accuracy* drops until new days are learned.
+**Learn from date** (options): yields before this date are ignored – useful after shade was removed or the system was extended. Daily training days before this date are removed for good, so *training completeness* drops until new days are learned.
 
 ## Data Sources
 

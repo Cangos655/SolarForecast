@@ -30,11 +30,14 @@ from .const import (
     DEFAULT_CELL_TEMP_OFFSET,
     DEFAULT_TEMP_COEFFICIENT,
     DOMAIN,
+    FORECAST_LOG_DAYS,
     HOURLY_BOOTSTRAP_DAYS,
     HOURLY_MAX_DAYS,
     MIN_YIELD_KWH,
+    OPEN_METEO_HISTORICAL_FORECAST_URL,
     UPDATE_INTERVAL,
 )
+from .correction import forecast_accuracy, radiation_ratios
 from .hourly import (
     Irradiance,
     Orientation,
@@ -114,6 +117,11 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             STORAGE_KEY_TEMPLATE.format(entry_id=config_entry.entry_id),
         )
         self._history: list[TrainingEntry] = []
+        # Morning forecast per day {date: {radiation_sum, sunshine_duration,
+        # daylight_duration, kwh}}: radiation correction and accuracy
+        self._forecast_log: dict[str, dict[str, Any]] = {}
+        self._backfill_checked: date | None = None
+        self._accuracy: dict[str, Any] | None = None
 
         # Hourly model: learned hours (see hourly.py)
         self._hourly_store: Store = Store(
@@ -167,7 +175,13 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         return counts
 
     @property
-    def model_accuracy(self) -> float:
+    def model_accuracy(self) -> float | None:
+        """Real forecast accuracy in %, None until enough days are known."""
+        return self._accuracy["accuracy"] if self._accuracy else None
+
+    @property
+    def training_completeness(self) -> float:
+        """Share of the training slots filled (the former model accuracy)."""
         return get_model_accuracy(self._history)
 
     @property
@@ -197,7 +211,14 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
     async def _load_history(self) -> None:
         stored = await self._store.async_load()
-        if not stored or not isinstance(stored.get("history"), list):
+        if not stored:
+            return
+        log = stored.get("forecast_log")
+        if isinstance(log, dict):
+            self._forecast_log = {
+                d: v for d, v in log.items() if self._is_valid_iso_date(d) and isinstance(v, dict)
+            }
+        if not isinstance(stored.get("history"), list):
             return
 
         # Clear history when data format changed (e.g. date attribution fix)
@@ -231,7 +252,11 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Loaded %d training entries from storage", len(self._history))
 
     async def _save_history(self) -> None:
-        await self._store.async_save({"history": self._history, "data_version": CURRENT_DATA_VERSION})
+        await self._store.async_save({
+            "history": self._history,
+            "data_version": CURRENT_DATA_VERSION,
+            "forecast_log": self._forecast_log,
+        })
 
     async def _load_hourly(self) -> None:
         stored = await self._hourly_store.async_load()
@@ -529,6 +554,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
         weather_days = await fetch_historical_range(session, self._latitude, self._longitude, start, end)
         weather_by_date = {w["date"]: w for w in weather_days}
+        forecast_by_date = await self._forecasts_for([d for d in new_dates if d in weather_by_date])
 
         changed = False
         for date_str in new_dates:
@@ -544,11 +570,79 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 self._history,
                 self._temp_coefficient,
                 self._cell_temp_offset,
+                forecast_by_date.get(date_str),
             )
             _LOGGER.info("Auto-trained: %s → %.2f kWh (%s)", date_str, yield_kwh, weather.get("bucket", "?"))
             changed = True
 
         return changed
+
+    async def _forecasts_for(self, dates: list[str]) -> dict[str, dict[str, Any]]:
+        """What was forecast for past days: the logged morning forecast, else
+        the stored forecast of the Historical Forecast API."""
+        result = {d: self._forecast_log[d] for d in dates if d in self._forecast_log}
+        missing = sorted(d for d in dates if d not in result)
+        if missing:
+            days = await fetch_historical_range(
+                async_get_clientsession(self.hass),
+                self._latitude,
+                self._longitude,
+                missing[0],
+                missing[-1],
+                OPEN_METEO_HISTORICAL_FORECAST_URL,
+            )
+            for day in days:
+                if day["date"] in missing:
+                    result[day["date"]] = day
+        return result
+
+    async def _backfill_forecasts(self) -> bool:
+        """Give trained days from before 1.2.0 their forecast radiation.
+
+        Once a day at most; returns True when entries changed.
+        """
+        today = dt_util.now().date()
+        if self._backfill_checked == today:
+            return False
+        self._backfill_checked = today
+        lacking = [
+            e for e in self._history
+            if not e.get("is_auto_fill", False) and "forecast_radiation" not in e
+        ]
+        if not lacking:
+            return False
+        forecasts = await self._forecasts_for([e["date"] for e in lacking])
+        filled = 0
+        for entry in lacking:
+            day = forecasts.get(entry["date"])
+            if not day or (day.get("radiation_sum") or 0) <= 0:
+                continue
+            entry["forecast_radiation"] = day["radiation_sum"]
+            entry["forecast_bucket"] = get_bucket(
+                day.get("sunshine_duration", 0), day.get("daylight_duration", 1)
+            )
+            filled += 1
+        if filled:
+            _LOGGER.info("Radiation correction: added the forecast radiation to %d trained days", filled)
+        return filled > 0
+
+    async def _log_morning_forecast(self, forecasts: list[dict[str, Any]], day: date) -> None:
+        """Keep the morning forecast of ``day`` for correction and accuracy."""
+        today = next((f for f in forecasts if f.get("date") == day.isoformat()), None)
+        if today is None:
+            return
+        self._forecast_log[day.isoformat()] = {
+            "radiation_sum": today.get("radiation_sum", 0),
+            "sunshine_duration": today.get("sunshine_duration", 0),
+            "daylight_duration": today.get("daylight_duration", 1),
+            "kwh": today.get("expected_kwh"),
+        }
+        cutoff = (day - timedelta(days=FORECAST_LOG_DAYS)).isoformat()
+        self._forecast_log = {d: v for d, v in self._forecast_log.items() if d >= cutoff}
+        try:
+            await self._save_history()
+        except Exception:  # noqa: BLE001 - the forecast must not fail over this
+            _LOGGER.warning("Could not save the morning forecast", exc_info=True)
 
     # ------------------------------------------------------------------
     # DataUpdateCoordinator refresh
@@ -570,10 +664,17 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         daily_yields = await self._get_daily_solar_yields()
 
         # 3. Auto-train ML model
-        if await self._auto_train(daily_yields):
+        changed = await self._auto_train(daily_yields)
+        try:
+            changed = await self._backfill_forecasts() or changed
+        except Exception:  # noqa: BLE001 - the forecast must not fail over this
+            _LOGGER.warning("Could not add the forecast radiation to trained days", exc_info=True)
+        if changed:
             await self._save_history()
 
-        # 4. Calculate forecasts for each day
+        # 4. Calculate forecasts for each day, radiation corrected per bucket
+        ratios = radiation_ratios(self._history)
+        self._accuracy = forecast_accuracy(self._forecast_log, daily_yields)
         forecast_list = weather_data.get("forecast", [])
         forecasts = []
         for day in forecast_list:
@@ -582,6 +683,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 self._history,
                 self._temp_coefficient,
                 self._cell_temp_offset,
+                ratios,
             )
             bucket = get_bucket(
                 day.get("sunshine_duration", 0),
@@ -628,6 +730,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             self._morning_day = now.astimezone(tz).date()
             self._morning_computed = int(now.timestamp())
             self._morning_hours = day_hours(hourly, self._morning_day, tz)
+            await self._log_morning_forecast(forecasts, self._morning_day)
         try:
             await self._save_live()
         except Exception:  # noqa: BLE001 - the forecast must not fail over this
@@ -640,6 +743,9 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 "date": e.get("date"),
                 "kwh": round(e.get("yield_kwh", 0), 2),
                 "radiation": round(e.get("radiation", 0), 1),
+                "forecast_radiation": (
+                    round(e["forecast_radiation"], 2) if "forecast_radiation" in e else None
+                ),
                 "bucket": e.get("bucket"),
                 "optical_index": round(e.get("optical_index", 0), 4),
                 "auto": e.get("is_auto_fill", False),
@@ -650,6 +756,9 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             "forecasts": forecasts,
             "yesterday": weather_data.get("yesterday"),
             "model_accuracy": self.model_accuracy,
+            "accuracy": self._accuracy,
+            "training_completeness": self.training_completeness,
+            "radiation_correction": ratios,
             "training_count": self.training_count,
             "training_per_bucket": self.training_per_bucket,
             "training_history": training_history,

@@ -215,7 +215,9 @@ class SolarForecastCard extends HTMLElement {
     const countState     = this._s(entityTraining);
     const conditionState = this._s(entityCondition);
 
-    const accuracy = accuracyState ? parseFloat(accuracyState.state) || 0 : 0;
+    // Real forecast accuracy (1.2.0+): unknown until a few days are compared
+    const accuracyValue = accuracyState ? parseFloat(accuracyState.state) : NaN;
+    const accuracyText = Number.isFinite(accuracyValue) ? `${accuracyValue.toFixed(0)}%` : "–";
     const trainingCount = countState ? parseInt(countState.state) || 0 : 0;
     const countAttrs = countState ? countState.attributes || {} : {};
     const bucketSunny = countAttrs.sunny ?? "—";
@@ -413,7 +415,7 @@ class SolarForecastCard extends HTMLElement {
             <div class="training-bucket-inline"><span>⛅</span><span style="color:#6366f1;">${bucketMixed}/${maxPerBucket}</span></div>
             <div class="training-bucket-inline"><span>☁️</span><span style="color:#64748b;">${bucketOvercast}/${maxPerBucket}</span></div>
           </div>
-          <span class="training-accuracy">${accuracy.toFixed(0)}%</span>
+          <span class="training-accuracy" title="Forecast accuracy">${accuracyText}</span>
         </div>
       </div>
     `;

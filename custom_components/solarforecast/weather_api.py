@@ -204,8 +204,15 @@ async def fetch_historical_range(
     longitude: float,
     start_date: str,
     end_date: str,
+    url: str = OPEN_METEO_ARCHIVE_URL,
 ) -> list[ForecastDay]:
-    """Fetch weather data for a date range from the archive API."""
+    """Fetch daily weather of a date range.
+
+    From the archive API (measured) by default; with
+    ``url=OPEN_METEO_HISTORICAL_FORECAST_URL`` the stored forecasts of those
+    days instead, used for the radiation correction of days that have no
+    logged morning forecast.
+    """
     params = {
         "latitude": latitude,
         "longitude": longitude,
@@ -216,7 +223,7 @@ async def fetch_historical_range(
     }
 
     try:
-        async with session.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
             resp.raise_for_status()
             data = await resp.json()
 
@@ -224,7 +231,7 @@ async def fetch_historical_range(
         times = daily.get("time", [])
         return [_parse_day(daily, i) for i in range(len(times))]
     except Exception as exc:
-        _LOGGER.warning("Could not fetch archive range %s–%s: %s", start_date, end_date, exc)
+        _LOGGER.warning("Could not fetch daily weather %s–%s from %s: %s", start_date, end_date, url, exc)
         return []
 
 

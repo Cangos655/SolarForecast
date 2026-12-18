@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, timedelta
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .const import (
     BUCKET_MIXED,
@@ -42,6 +42,9 @@ class TrainingEntry(TypedDict):
     bucket: str        # sunny | mixed | overcast
     optical_index: float
     is_auto_fill: bool
+    # Radiation forecast for this day and its bucket (see correction.py)
+    forecast_radiation: NotRequired[float]
+    forecast_bucket: NotRequired[str]
 
 
 class ForecastDay(TypedDict):
@@ -148,19 +151,25 @@ def calculate_expected_yield(
     history: list[TrainingEntry],
     temp_coefficient: float = DEFAULT_TEMP_COEFFICIENT,
     cell_temp_offset: float = DEFAULT_CELL_TEMP_OFFSET,
+    ratios: dict[str, float] | None = None,
 ) -> float:
-    """Calculate expected kWh yield for a single forecast day."""
+    """Calculate expected kWh yield for a single forecast day.
+
+    ``ratios`` ({bucket: measured / forecast radiation}, correction.py)
+    corrects a known bias of the radiation forecast.
+    """
     if not day.get("radiation_sum") or day["radiation_sum"] <= 0:
         return 0.0
 
     bucket = get_bucket(day.get("sunshine_duration", 0), day.get("daylight_duration", 1))
+    radiation = day["radiation_sum"] * (ratios or {}).get(bucket, 1.0)
     optical_index = get_effective_index(history, bucket)
     temp_penalty = get_temp_penalty(
         day.get("temp_max", 20),
         temp_coefficient,
         cell_temp_offset,
     )
-    return round(day["radiation_sum"] * optical_index * temp_penalty, 2)
+    return round(radiation * optical_index * temp_penalty, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +183,12 @@ def save_training_entry(
     history: list[TrainingEntry],
     temp_coefficient: float = DEFAULT_TEMP_COEFFICIENT,
     cell_temp_offset: float = DEFAULT_CELL_TEMP_OFFSET,
+    forecast: ForecastDay | None = None,
 ) -> list[TrainingEntry]:
     """Add a real yield observation to the training history.
+
+    ``forecast`` is what was forecast for that day (radiation and bucket);
+    it is kept with the entry for the radiation correction (correction.py).
 
     Removes any existing entry for the same date, applies auto-fill for
     untrained buckets on the first ever entry, and enforces per-bucket caps.
@@ -219,6 +232,12 @@ def save_training_entry(
         "optical_index": optical_index,
         "is_auto_fill": False,
     }
+    if forecast and (forecast.get("radiation_sum") or 0) > 0:
+        new_entry["forecast_radiation"] = forecast["radiation_sum"]
+        new_entry["forecast_bucket"] = get_bucket(
+            forecast.get("sunshine_duration", 0),
+            forecast.get("daylight_duration", 1),
+        )
     updated.append(new_entry)
 
     # Auto-fill other buckets on very first real entry

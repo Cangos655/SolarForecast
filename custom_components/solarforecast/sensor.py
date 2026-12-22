@@ -151,9 +151,11 @@ class SolarForecastForecastSensor(SolarForecastBaseSensor):
 # ---------------------------------------------------------------------------
 
 class SolarForecastAccuracySensor(SolarForecastBaseSensor):
-    """Real forecast accuracy in percent: morning forecast vs. yield.
+    """Forecast accuracy in percent, hidden since 1.3.0.
 
-    Unknown until a few days with both values are known (correction.py).
+    The value was not meaningful with low winter yields, so it stays unknown
+    while a local archive collects data for a better measure. The sensor is
+    kept so dashboards and automations that use it keep working.
     """
 
     def __init__(self, coordinator: SolarForecastCoordinator, entry: ConfigEntry) -> None:
@@ -169,11 +171,7 @@ class SolarForecastAccuracySensor(SolarForecastBaseSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         data = self.coordinator.data or {}
-        accuracy = data.get("accuracy") or {}
         return {
-            "days_compared": accuracy.get("days", 0),
-            "bias_percent": accuracy.get("bias_pct"),
-            "mean_deviation_kwh": accuracy.get("mean_abs_kwh"),
             "radiation_correction": data.get("radiation_correction", {}),
             "training_completeness": data.get("training_completeness"),
         }

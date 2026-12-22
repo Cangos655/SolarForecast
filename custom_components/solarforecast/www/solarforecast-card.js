@@ -8,7 +8,7 @@
  *   title: "My Solar Forecast"         (optional)
  */
 
-const CARD_VERSION = "1.2.0";
+const CARD_VERSION = "1.3.0";
 
 const WEATHER_ICONS = {
   0: "☀️", 1: "🌤", 2: "⛅", 3: "☁️",
@@ -89,7 +89,6 @@ function discoverSolarForecastEntities(hass) {
     entity_today: ["_today"], entity_tomorrow: ["_tomorrow"],
     entity_day3: ["_day_3"], entity_day4: ["_day_4"], entity_day5: ["_day_5"],
     entity_day6: ["_day_6"], entity_day7: ["_day_7"], entity_day8: ["_day_8"],
-    entity_accuracy: ["_model_accuracy"],
     entity_training: ["_training_count", "_training_entries"],
     entity_condition: ["_today_condition"],
   };
@@ -104,7 +103,7 @@ function discoverSolarForecastEntities(hass) {
   const metaPrefix = forecastPrefix.replace(/_forecast$/, "");
   for (const [key, suffixList] of Object.entries(suffixes)) {
     if (key === "entity_today") continue;
-    const isMeta = ["entity_accuracy", "entity_training", "entity_condition"].includes(key);
+    const isMeta = ["entity_training", "entity_condition"].includes(key);
     const prefix = isMeta ? metaPrefix : forecastPrefix;
     let found = false;
     for (const suffix of suffixList) {
@@ -184,7 +183,6 @@ class SolarForecastCard extends HTMLElement {
     const entityDay6      = cfg.entity_day6      || (disc && disc.entity_day6);
     const entityDay7      = cfg.entity_day7      || (disc && disc.entity_day7);
     const entityDay8      = cfg.entity_day8      || (disc && disc.entity_day8);
-    const entityAccuracy  = cfg.entity_accuracy  || (disc && disc.entity_accuracy);
     const entityTraining  = cfg.entity_training  || (disc && disc.entity_training);
     const entityCondition = cfg.entity_condition || (disc && disc.entity_condition);
 
@@ -211,13 +209,10 @@ class SolarForecastCard extends HTMLElement {
       };
     }).filter(Boolean);
 
-    const accuracyState  = this._s(entityAccuracy);
     const countState     = this._s(entityTraining);
     const conditionState = this._s(entityCondition);
 
-    // Real forecast accuracy (1.2.0+): unknown until a few days are compared
-    const accuracyValue = accuracyState ? parseFloat(accuracyState.state) : NaN;
-    const accuracyText = Number.isFinite(accuracyValue) ? `${accuracyValue.toFixed(0)}%` : "–";
+    // Forecast accuracy is hidden since 1.3.0 (not meaningful with low winter yields)
     const trainingCount = countState ? parseInt(countState.state) || 0 : 0;
     const countAttrs = countState ? countState.attributes || {} : {};
     const bucketSunny = countAttrs.sunny ?? "—";
@@ -352,15 +347,6 @@ class SolarForecastCard extends HTMLElement {
         font-weight: 700;
       }
       .training-bucket-inline span:first-child { font-size: 13px; }
-      .training-accuracy {
-        font-size: 12px;
-        font-weight: 700;
-        background: rgba(99,102,241,0.15);
-        color: #818cf8;
-        border-radius: 20px;
-        padding: 2px 8px;
-        white-space: nowrap;
-      }
     `;
 
     const conditionColor = CONDITION_COLORS[todayCondition] || "#6366f1";
@@ -415,7 +401,6 @@ class SolarForecastCard extends HTMLElement {
             <div class="training-bucket-inline"><span>⛅</span><span style="color:#6366f1;">${bucketMixed}/${maxPerBucket}</span></div>
             <div class="training-bucket-inline"><span>☁️</span><span style="color:#64748b;">${bucketOvercast}/${maxPerBucket}</span></div>
           </div>
-          <span class="training-accuracy" title="Forecast accuracy">${accuracyText}</span>
         </div>
       </div>
     `;

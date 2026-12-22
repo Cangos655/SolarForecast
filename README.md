@@ -77,7 +77,7 @@ The entity IDs start with your location name, e.g. `sensor.home_solar_forecast_t
 | `…_solar_forecast_today` | kWh | Forecasted yield today |
 | `…_solar_forecast_tomorrow` | kWh | Forecasted yield tomorrow |
 | `…_solar_forecast_day_3` … `_day_8` | kWh | Days +2 to +7 |
-| `…_solar_forecast_model_accuracy` | % | Real forecast accuracy: each morning's forecast compared with the day's real yield, over the last 30 days. Unknown for the first 3 days. Attributes: `days_compared`, `bias_percent` (positive: forecast too high), `mean_deviation_kwh`, `radiation_correction`, `training_completeness` (see below) |
+| `…_solar_forecast_model_accuracy` | % | Forecast accuracy, paused since 1.3.0: shows "unknown" (see below). Kept so dashboards and automations keep working. Attributes: `radiation_correction`, `training_completeness` |
 | `…_solar_forecast_training_count` | — | Number of real training data points |
 | `…_solar_forecast_today_condition` | — | Weather bucket: sunny / mixed / overcast |
 | `…_solar_forecast_power_now` | W | Expected power right now. Attributes show the orientation in use (`orientation_source`, `tilt`, `azimuth`) |
@@ -108,12 +108,11 @@ entity_today: sensor.home_solar_forecast_today
 entity_tomorrow: sensor.home_solar_forecast_tomorrow
 entity_day3: sensor.home_solar_forecast_day_3
 entity_day4: sensor.home_solar_forecast_day_4
-entity_accuracy: sensor.home_solar_forecast_model_accuracy
 entity_training: sensor.home_solar_forecast_training_count
 entity_condition: sensor.home_solar_forecast_today_condition
 ```
 
-Displays: today's yield, weather condition and temperature; a 4-day forecast strip; and a compact ML training overview (Sunny / Mixed / Overcast · Accuracy).
+Displays: today's yield, weather condition and temperature; a 4-day forecast strip; and a compact ML training overview (Sunny / Mixed / Overcast).
 
 ## How the ML Model Works
 
@@ -138,7 +137,15 @@ Newer data is weighted 10× more than older data (linear weighting from 10 down 
 
 **Radiation correction** (since 1.2.0): weather models often get grey days wrong. Under thick cloud the forecast radiation can be half of what is measured later, and the forecast follows it. For every trained day the radiation that was forecast is kept next to the measured one; per weather bucket the integration learns the ratio *measured ÷ forecast* and corrects the forecast radiation with it (newer days count more, limited to 0.5–2.5). A bucket with fewer than 5 such days is not corrected. The forecast of a day is taken from the morning forecast the integration logged; days from before the update get the stored forecast of Open-Meteo's Historical Forecast API once. The ratios in use are shown in the `radiation_correction` attribute of *Model accuracy*.
 
-**Model accuracy** (since 1.2.0) is the real forecast error: every morning the day's forecast total is logged, and once the day is over it is compared with the real yield: `accuracy = 100 % × (1 − Σ|forecast − yield| ÷ Σ yield)` over the last 30 days. Days below 0.5 kWh are left out. It stays unknown until 3 days are compared. The former value, training completeness (up to 90% from the number of real training days of a 30-day cap, plus up to +10% once all three weather buckets have real data), is now the attribute `training_completeness`.
+**Forecast accuracy is paused for now** (since 1.3.0). With the low yields of winter the value was not meaningful, a single day could move it a lot. The sensor *Model accuracy* shows "unknown" and the card no longer shows it. A better way to measure the accuracy is being worked on. Training completeness (up to 90% from the number of real training days of a 30-day cap, plus up to +10% once all three weather buckets have real data) stays available as the attribute `training_completeness`.
+
+**Local forecast archive** (since 1.3.0): to build that measure on solid data, the integration keeps a small archive in Home Assistant's storage (`.storage/solarforecast_<entry>_archive`) for up to 365 days; older days drop out. Per day it holds:
+
+- at 0, 6, 12 and 18 o'clock the forecast for the whole day and for the rest of the day, with the weather bucket of that forecast; at 18 o'clock also the forecast for tomorrow,
+- the real yield hour by hour, read from the recorder's hourly statistics once the day is over (the recorder usually keeps hourly history for about 10 days only),
+- the clear-sky irradiance of every hour (Haurwitz model, Wh/m²) and the weather bucket the day was trained with.
+
+A time missed during a restart is taken at the next update inside its window, with the time it was taken; if the window has passed it is stored as missing, never guessed. Only daylight hours are kept, so a full year takes about 0.4 MB. The archive stays on your system and is never sent anywhere.
 
 ## How the Hourly Forecast Works
 

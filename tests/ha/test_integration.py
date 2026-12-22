@@ -493,5 +493,92 @@ async def test_radiation_correction_and_accuracy(recorder_mock, enable_custom_in
     accuracy = [s for e, s in states.items() if e.endswith("model_accuracy")][0]
     assert accuracy.state == "unknown"
     assert accuracy.attributes["radiation_correction"]["overcast"] == 2.0
-    assert accuracy.attributes["days_compared"] == 0
+    # Hidden since 1.3.0: the accuracy attributes are gone
+    for hidden in ("days_compared", "bias_percent", "mean_deviation_kwh"):
+        assert hidden not in accuracy.attributes
     assert accuracy.attributes["training_completeness"] > 0
+
+
+async def test_forecast_archive(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, freezer, hass_storage):
+    """Slots at 0/6/12/18 h, missed ones marked, past days closed with real hours."""
+    from homeassistant.components.recorder.models import StatisticMeanType, StatisticMetaData
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    freezer.move_to(datetime(2026, 12, 22, 9, 30, tzinfo=BERLIN))
+
+    # 22.12.: 0.5 kWh per hour from 10 to 14 local
+    rows, total = [], 0.0
+    t = datetime(2026, 12, 21, 0, tzinfo=BERLIN)
+    while t < datetime(2026, 12, 23, tzinfo=BERLIN):
+        if t.day == 22 and 10 <= t.hour < 14:
+            total += 0.5
+        rows.append({"start": t.astimezone(timezone.utc), "state": total, "sum": total})
+        t += timedelta(hours=1)
+    async_import_statistics(hass, StatisticMetaData(
+        has_sum=True, mean_type=StatisticMeanType.NONE, name=None, source="recorder",
+        statistic_id="sensor.pv", unit_of_measurement="kWh", unit_class="energy",
+    ), rows)
+    await async_wait_recording_done(hass)
+
+    def mock_apis():
+        aioclient_mock.clear_requests()
+        aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())
+        aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": {"time": []}})
+        aioclient_mock.get("https://historical-forecast-api.open-meteo.com/v1/forecast", json={"hourly": {}})
+
+    mock_apis()
+    hass.states.async_set(
+        "sensor.pv", str(total), {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": "kWh"}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+
+    day = coordinator._archive["days"]["2026-12-22"]
+    assert day["slots"]["0"] is None             # installed after 06:00
+    captured, day_kwh, rest_kwh, bucket, tomorrow = day["slots"]["6"]
+    assert day_kwh == pytest.approx(coordinator.data["forecasts"][0]["expected_kwh"], abs=0.01)
+    assert 0 < rest_kwh <= day_kwh + 0.01
+    assert bucket in ("sunny", "mixed", "overcast")
+    assert tomorrow is None
+
+    # 18:05: the slot keeps tomorrow's forecast too
+    freezer.move_to(datetime(2026, 12, 22, 18, 5, tzinfo=BERLIN))
+    mock_apis()
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    day = coordinator._archive["days"]["2026-12-22"]
+    assert day["slots"]["12"] is None              # no update between 12 and 18
+    assert day["slots"]["18"][4] == pytest.approx(coordinator.data["forecasts"][1]["expected_kwh"], abs=0.01)
+    assert day["slots"]["18"][2] == pytest.approx(0, abs=0.01)  # nothing left after sunset
+
+    # Next morning 03:10: slot 0 caught up late, yesterday closed with its hours
+    freezer.move_to(datetime(2026, 12, 23, 3, 10, tzinfo=BERLIN))
+    mock_apis()
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    archive = coordinator._archive
+    assert archive["days"]["2026-12-23"]["slots"]["0"][0] == int(datetime(2026, 12, 23, 3, 10, tzinfo=BERLIN).timestamp())
+    closed = archive["days"]["2026-12-22"]
+    start = datetime.fromtimestamp(closed["start"], BERLIN)
+    by_hour = {(start + timedelta(hours=i)).hour: v for i, v in enumerate(closed["yield"])}
+    assert [by_hour[h] for h in (10, 11, 12, 13)] == [0.5, 0.5, 0.5, 0.5]
+    assert by_hour[9] == 0.0 and by_hour[14] == 0.0
+    assert len(closed["clear_sky"]) == len(closed["yield"])
+    assert max(closed["clear_sky"]) > 100
+
+    # Saved locally, nothing else
+    stored = hass_storage[f"{DOMAIN}_{entry.entry_id}_archive"]["data"]
+    assert stored["format"] == 1 and "2026-12-22" in stored["days"]
+    assert not [c for c in aioclient_mock.mock_calls if "open-meteo" not in str(c[1])]
+
+    # The accuracy sensor stays, unknown
+    accuracy = [s for s in hass.states.async_all("sensor") if s.entity_id.endswith("model_accuracy")][0]
+    assert accuracy.state == "unknown"

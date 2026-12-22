@@ -37,9 +37,11 @@ from .const import (
     OPEN_METEO_HISTORICAL_FORECAST_URL,
     UPDATE_INTERVAL,
 )
-from .correction import forecast_accuracy, radiation_ratios
+from . import archive as forecast_archive
+from .correction import radiation_ratios
 from .hourly import (
     Irradiance,
+    energy_between,
     Orientation,
     Sample,
     apply_frozen,
@@ -72,6 +74,9 @@ HOURLY_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_hourly"
 HOURLY_FORMAT = 3
 # Frozen hours and the morning forecast, saved every update (small)
 LIVE_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_live"
+# Local forecast archive (archive.py): forecasts at 0/6/12/18 h and real
+# hourly yields for up to a year, for a later accuracy measure. Never sent.
+ARCHIVE_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_archive"
 
 # Recorder statistics are always requested in kWh: Home Assistant converts
 # sensors that report Wh or MWh (issue #3).
@@ -121,7 +126,6 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         # daylight_duration, kwh}}: radiation correction and accuracy
         self._forecast_log: dict[str, dict[str, Any]] = {}
         self._backfill_checked: date | None = None
-        self._accuracy: dict[str, Any] | None = None
 
         # Hourly model: learned hours (see hourly.py)
         self._hourly_store: Store = Store(
@@ -143,6 +147,13 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         self._morning_day: date | None = None
         self._morning_computed: int | None = None
         self._morning_hours: dict[int, float] = {}
+
+        self._archive_store: Store = Store(
+            hass,
+            STORAGE_VERSION,
+            ARCHIVE_STORAGE_KEY_TEMPLATE.format(entry_id=config_entry.entry_id),
+        )
+        self._archive: dict[str, Any] | None = None  # loaded on first update
 
         super().__init__(
             hass,
@@ -176,8 +187,9 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
     @property
     def model_accuracy(self) -> float | None:
-        """Real forecast accuracy in %, None until enough days are known."""
-        return self._accuracy["accuracy"] if self._accuracy else None
+        """Hidden since 1.3.0: with low winter yields the value was not
+        meaningful. The archive collects data for a better measure."""
+        return None
 
     @property
     def training_completeness(self) -> float:
@@ -390,7 +402,9 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("Read %d daily solar yield entries from recorder", len(daily_yields))
         return daily_yields
 
-    async def _get_hourly_solar_yields(self, start: datetime, end: datetime) -> dict[int, float]:
+    async def _get_hourly_solar_yields(
+        self, start: datetime, end: datetime, raise_errors: bool = False
+    ) -> dict[int, float]:
         """Return {hour start epoch: kWh} from the recorder's hourly statistics."""
         try:
             stats = await get_instance(self.hass).async_add_executor_job(
@@ -404,6 +418,8 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 {"change"},
             )
         except Exception as exc:  # noqa: BLE001
+            if raise_errors:
+                raise
             _LOGGER.warning("Could not read hourly recorder statistics: %s", exc)
             return {}
 
@@ -645,6 +661,60 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("Could not save the morning forecast", exc_info=True)
 
     # ------------------------------------------------------------------
+    # Local forecast archive (archive.py)
+    # ------------------------------------------------------------------
+
+    async def _update_archive(
+        self,
+        forecasts: list[dict[str, Any]],
+        hourly: list[tuple[int, float]],
+        tz: ZoneInfo,
+    ) -> None:
+        if self._archive is None:
+            self._archive = forecast_archive.load_archive(await self._archive_store.async_load())
+        archive = self._archive
+        now = dt_util.utcnow()
+        today = now.astimezone(tz).date()
+        by_date = {f.get("date"): f for f in forecasts}
+
+        def take(slot: int) -> list[Any]:
+            day = by_date.get(today.isoformat()) or {}
+            tomorrow = by_date.get((today + timedelta(days=1)).isoformat()) or {}
+            slot_start = datetime.combine(today, datetime.min.time(), tz) + timedelta(hours=slot)
+            day_end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tz)
+            rest = energy_between(hourly, slot_start.timestamp(), day_end.timestamp()) if hourly else None
+            return [day.get("expected_kwh"), rest, day.get("condition"), tomorrow.get("expected_kwh")]
+
+        changed = forecast_archive.update_slots(archive, now, tz, take)
+
+        for day in forecast_archive.days_to_close(archive, now, tz):
+            hours = forecast_archive.day_start_epochs(day, tz)
+            try:
+                yields = await self._get_hourly_solar_yields(
+                    dt_util.utc_from_timestamp(hours[0]),
+                    dt_util.utc_from_timestamp(hours[-1] + 3600),
+                    raise_errors=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - tried again next update
+                _LOGGER.debug("Archive: could not read the hours of %s: %s", day, exc)
+                break
+            trained = next((e for e in self._history if e.get("date") == day.isoformat()), None)
+            forecast_archive.close_day(
+                archive,
+                day,
+                tz,
+                yields,
+                self._latitude,
+                self._longitude,
+                trained.get("bucket") if trained and not trained.get("is_auto_fill") else None,
+            )
+            changed = True
+
+        changed = forecast_archive.prune(archive, today) or changed
+        if changed:
+            await self._archive_store.async_save(archive)
+
+    # ------------------------------------------------------------------
     # DataUpdateCoordinator refresh
     # ------------------------------------------------------------------
 
@@ -674,7 +744,6 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
         # 4. Calculate forecasts for each day, radiation corrected per bucket
         ratios = radiation_ratios(self._history)
-        self._accuracy = forecast_accuracy(self._forecast_log, daily_yields)
         forecast_list = weather_data.get("forecast", [])
         forecasts = []
         for day in forecast_list:
@@ -736,6 +805,12 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         except Exception:  # noqa: BLE001 - the forecast must not fail over this
             _LOGGER.warning("Could not save frozen hours", exc_info=True)
 
+        # 7. Local archive: forecasts at 0/6/12/18 h, real hours of past days
+        try:
+            await self._update_archive(forecasts, hourly, tz)
+        except Exception:  # noqa: BLE001 - the forecast must not fail over this
+            _LOGGER.warning("Could not update the forecast archive", exc_info=True)
+
         # Build compact history for sensor attributes
         training_history = []
         for e in self._history:
@@ -756,7 +831,6 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             "forecasts": forecasts,
             "yesterday": weather_data.get("yesterday"),
             "model_accuracy": self.model_accuracy,
-            "accuracy": self._accuracy,
             "training_completeness": self.training_completeness,
             "radiation_correction": ratios,
             "training_count": self.training_count,

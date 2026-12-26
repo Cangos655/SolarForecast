@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,6 +36,8 @@ from .const import (
     HOURLY_MAX_DAYS,
     MIN_YIELD_KWH,
     OPEN_METEO_HISTORICAL_FORECAST_URL,
+    SOURCE_MEAN,
+    SOURCE_SINGLE,
     UPDATE_INTERVAL,
 )
 from . import archive as forecast_archive
@@ -71,7 +74,10 @@ HOURLY_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_hourly"
 # Format 3: energy always in kWh and the yield sensor stored with the hours.
 # Up to 1.1.0 a sensor in Wh or MWh was stored unconverted (issue #3), so
 # format 2 hours are learned again from the recorder.
-HOURLY_FORMAT = 3
+# Format 4: irradiance is the mean of several weather models. Format 3 hours
+# (one model) keep their yields and get the irradiance fetched again.
+HOURLY_FORMAT = 4
+HOURLY_FORMAT_ONE_MODEL = 3
 # Frozen hours and the morning forecast, saved every update (small)
 LIVE_STORAGE_KEY_TEMPLATE = f"{DOMAIN}_{{entry_id}}_live"
 # Local forecast archive (archive.py): forecasts at 0/6/12/18 h and real
@@ -135,6 +141,8 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         )
         self._samples: list[Sample] = []
         self._hourly_checked: date | None = None
+        self._samples_outdated = False      # hours of HOURLY_FORMAT_ONE_MODEL
+        self._samples_renewed_on: date | None = None
 
         # Honest past: hours keep the value forecast before they began, and
         # the day's forecast as it stood in the morning is kept (hourly.py)
@@ -274,7 +282,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         stored = await self._hourly_store.async_load()
         if (
             not stored
-            or stored.get("format") != HOURLY_FORMAT
+            or stored.get("format") not in (HOURLY_FORMAT, HOURLY_FORMAT_ONE_MODEL)
             or stored.get("sensor") != self._solar_sensor
         ):
             # New install, hours stored by an older format (1.1.0b1: one
@@ -286,6 +294,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             Sample(int(t), float(e), Irradiance(float(g), float(b), float(d)))
             for t, e, g, b, d in stored.get("samples", [])
         ]
+        self._samples_outdated = bool(self._samples) and stored["format"] == HOURLY_FORMAT_ONE_MODEL
         detected = stored.get("detected")
         if detected:
             self._detected_orientation = Orientation(float(detected[0]), float(detected[1]))
@@ -314,7 +323,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
     async def _save_hourly(self) -> None:
         detected = self._detected_orientation
         await self._hourly_store.async_save({
-            "format": HOURLY_FORMAT,
+            "format": HOURLY_FORMAT_ONE_MODEL if self._samples_outdated else HOURLY_FORMAT,
             "sensor": self._solar_sensor,
             "samples": [
                 [s.start, round(s.energy_kwh, 4), *(round(v, 1) for v in s.irradiance)]
@@ -434,6 +443,34 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             # Negative changes are meter resets, not production
             yields[int(row_start)] = max(0.0, float(change))
         return yields
+
+    async def _renew_samples(self) -> bool:
+        """Fetch the irradiance of hours learned with one weather model again.
+
+        Their yields stay. Tried once a day; until it works the old hours are
+        used as they are.
+        """
+        today = dt_util.now().date()
+        if not self._samples_outdated or self._samples_renewed_on == today:
+            return False
+        self._samples_renewed_on = today
+        starts = [s.start for s in self._samples]
+        irradiance = await fetch_hourly_history(
+            async_get_clientsession(self.hass),
+            self._latitude,
+            self._longitude,
+            dt_util.utc_from_timestamp(min(starts)).date().isoformat(),
+            # one day more: the value of an hour is stamped with its end
+            min(dt_util.utc_from_timestamp(max(starts)).date() + timedelta(days=1), today).isoformat(),
+        )
+        if not irradiance:
+            return False
+        renewed = [replace(s, irradiance=irradiance[s.start]) for s in self._samples if s.start in irradiance]
+        _LOGGER.info("Hourly model: renewed the irradiance of %d of %d hours", len(renewed), len(self._samples))
+        self._samples = renewed
+        self._samples_outdated = False
+        self._detected_on = None  # detect the orientation again
+        return True
 
     async def _update_hourly_samples(self) -> bool:
         """Learn the hours of days not learned yet.
@@ -595,8 +632,13 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
 
     async def _forecasts_for(self, dates: list[str]) -> dict[str, dict[str, Any]]:
         """What was forecast for past days: the logged morning forecast, else
-        the stored forecast of the Historical Forecast API."""
-        result = {d: self._forecast_log[d] for d in dates if d in self._forecast_log}
+        the stored forecast of the Historical Forecast API. Logged forecasts
+        of another source (one weather model) are not used."""
+        result = {
+            d: self._forecast_log[d]
+            for d in dates
+            if self._forecast_log.get(d, {}).get("source") == SOURCE_MEAN
+        }
         missing = sorted(d for d in dates if d not in result)
         if missing:
             days = await fetch_historical_range(
@@ -613,8 +655,10 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         return result
 
     async def _backfill_forecasts(self) -> bool:
-        """Give trained days from before 1.2.0 their forecast radiation.
+        """Give trained days the forecast radiation of the present source.
 
+        Concerns days from before 1.2.0 (none stored) and those forecast with
+        one weather model. A value of one model stays until the mean is there.
         Once a day at most; returns True when entries changed.
         """
         today = dt_util.now().date()
@@ -623,7 +667,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         self._backfill_checked = today
         lacking = [
             e for e in self._history
-            if not e.get("is_auto_fill", False) and "forecast_radiation" not in e
+            if not e.get("is_auto_fill", False) and e.get("forecast_source") != SOURCE_MEAN
         ]
         if not lacking:
             return False
@@ -633,6 +677,9 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             day = forecasts.get(entry["date"])
             if not day or (day.get("radiation_sum") or 0) <= 0:
                 continue
+            if day.get("source") != SOURCE_MEAN and "forecast_radiation" in entry:
+                continue
+            entry["forecast_source"] = day.get("source", SOURCE_SINGLE)
             entry["forecast_radiation"] = day["radiation_sum"]
             entry["forecast_bucket"] = get_bucket(
                 day.get("sunshine_duration", 0), day.get("daylight_duration", 1)
@@ -652,6 +699,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
             "sunshine_duration": today.get("sunshine_duration", 0),
             "daylight_duration": today.get("daylight_duration", 1),
             "kwh": today.get("expected_kwh"),
+            "source": today.get("source", SOURCE_SINGLE),
         }
         cutoff = (day - timedelta(days=FORECAST_LOG_DAYS)).isoformat()
         self._forecast_log = {d: v for d, v in self._forecast_log.items() if d >= cutoff}
@@ -767,7 +815,8 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         # 5. Hourly series: each day's total spread by learned sun-position shape
         tz = ZoneInfo(weather_data.get("timezone") or "UTC")
         try:
-            changed = await self._update_hourly_samples()
+            changed = await self._renew_samples()
+            changed = await self._update_hourly_samples() or changed
             changed = await self._update_detection(tz) or changed
             if changed:
                 await self._save_hourly()

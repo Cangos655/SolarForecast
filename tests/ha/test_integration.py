@@ -582,3 +582,95 @@ async def test_forecast_archive(recorder_mock, enable_custom_integrations, hass:
     # The accuracy sensor stays, unknown
     accuracy = [s for s in hass.states.async_all("sensor") if s.entity_id.endswith("model_accuracy")][0]
     assert accuracy.state == "unknown"
+
+
+async def test_update_from_one_weather_model(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, hass_storage):
+    """Stored values of one model are fetched again; yields and training days stay."""
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    models = ("icon_seamless", "ecmwf_ifs", "gfs_seamless", "meteofrance_seamless", "best_match")
+    today = dt_util.now().astimezone(BERLIN).date()
+    dates = [(today - timedelta(days=i)).isoformat() for i in range(6, 0, -1)]
+    noon = [int(datetime.fromisoformat(f"{d}T12:00").replace(tzinfo=BERLIN).timestamp()) for d in dates]
+    plain = {
+        "time": dates, "weather_code": [3] * 6, "temperature_2m_max": [8] * 6, "temperature_2m_min": [4] * 6,
+        "sunshine_duration": [0] * 6, "daylight_duration": [28000] * 6,
+        "sunrise": [f"{d}T08:30" for d in dates], "sunset": [f"{d}T16:30" for d in dates],
+    }
+    past = {"time": dates}
+    hours = {"time": [e + 3600 for e in noon]}
+    for i, m in enumerate(models):
+        past |= {f"{k}_{m}": v for k, v in plain.items() if k != "time"}
+        past[f"shortwave_radiation_sum_{m}"] = [99.0 if m == "best_match" else 1.0 + i] * 6   # mean 2.5
+        for k in HOURLY_FIELDS.split(","):
+            hours[f"{k}_{m}"] = [999 if m == "best_match" else 100 * (i + 1)] * 6             # mean 250
+    aioclient_mock.get("https://historical-forecast-api.open-meteo.com/v1/forecast", json={"hourly": hours, "daily": past})
+    aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": {"time": []}})
+    aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())
+    hass.states.async_set(
+        "sensor.pv", "100", {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": "kWh"}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    key = f"{DOMAIN}_{entry.entry_id}"
+    hass_storage[f"{key}_history"] = {"version": 1, "key": f"{key}_history", "data": {
+        "data_version": 5,
+        "forecast_log": {dates[-1]: {"radiation_sum": 1.0, "sunshine_duration": 0, "daylight_duration": 8, "kwh": 2.0}},
+        "history": [{
+            "date": d, "yield_kwh": 3.0, "radiation": 5.0, "temp_max": 8, "bucket": "overcast", "optical_index": 0.6,
+            "is_auto_fill": False, "forecast_radiation": 1.0, "forecast_bucket": "overcast",
+        } for d in dates],
+    }}
+    hass_storage[f"{key}_hourly"] = {"version": 1, "key": f"{key}_hourly", "data": {
+        "format": 3, "sensor": "sensor.pv", "samples": [[e, 0.7, 50, 50, 50] for e in noon],
+        "detected": None, "detected_on": None,
+    }}
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert [e["yield_kwh"] for e in coordinator.history] == [3.0] * 6
+    assert {e["forecast_radiation"] for e in coordinator.history} == {2.5}
+    assert coordinator.data["radiation_correction"]["overcast"] == 2.0
+    assert [(s.start, s.energy_kwh, s.irradiance) for s in coordinator._samples] == [
+        (e, 0.7, Irradiance(250, 250, 250)) for e in noon
+    ]
+    assert hass_storage[f"{key}_hourly"]["data"]["format"] == 4
+
+
+@pytest.mark.parametrize("status", [400, 500])
+async def test_models_refused_falls_back_to_one(recorder_mock, enable_custom_integrations, hass: HomeAssistant, status):
+    """A renamed model must not stop the forecast."""
+    import aiohttp
+    from custom_components.solarforecast import weather_api
+
+    asked = []
+
+    class Reply:
+        def __init__(self, refused):
+            self.refused = refused
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        def raise_for_status(self):
+            if self.refused:
+                raise aiohttp.ClientResponseError(None, (), status=status)
+
+        async def json(self):
+            return _forecast_payload()
+
+    class Session:
+        def get(self, url, params, timeout):
+            asked.append("models" in params)
+            return Reply("models" in params)
+
+    result = await weather_api.fetch_forecast(Session(), 51.0, 6.9)
+    assert asked == [True, False]
+    assert len(result["forecast"]) == 8
+    assert result["forecast"][0]["source"] == "single"

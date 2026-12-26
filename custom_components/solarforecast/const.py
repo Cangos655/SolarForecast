@@ -3,7 +3,8 @@ from datetime import timedelta
 
 DOMAIN = "solarforecast"
 # Hourly, so the hourly series follows new weather runs during the day.
-# That is about 24-30 Open-Meteo requests per day, far below the free limit.
+# That is about 24-30 Open-Meteo requests per day, far below the free limit
+# (also if every weather model of a request should count as one).
 UPDATE_INTERVAL = timedelta(hours=1)
 
 # Config entry keys
@@ -54,6 +55,17 @@ OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 OPEN_METEO_HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+
+# Weather models whose mean is the forecast (weather_api.py). All of them are
+# available worldwide. best_match, Open-Meteo's own choice of one model, is the
+# fallback; it is not averaged in, because in many places it is one of these.
+FORECAST_MODELS = ("icon_seamless", "ecmwf_ifs", "gfs_seamless", "meteofrance_seamless")
+FALLBACK_MODEL = "best_match"
+MIN_FORECAST_MODELS = 2     # fewer models with data for a day: fallback
+# Marks where a stored forecast came from. Values learned with another source
+# are fetched again, because every weather model has its own bias.
+SOURCE_MEAN = "mean4"
+SOURCE_SINGLE = "single"
 
 FORECAST_DAYS = 8
 ARCHIVE_LOOKBACK_DAYS = 30

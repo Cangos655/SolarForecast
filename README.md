@@ -147,9 +147,11 @@ Newer data is weighted 10× more than older data (linear weighting from 10 down 
 
 A time missed during a restart is taken at the next update inside its window, with the time it was taken; if the window has passed it is stored as missing, never guessed. Only daylight hours are kept, so a full year takes about 0.4 MB. The archive stays on your system and is never sent anywhere.
 
+**Several weather models** (since 1.4.0): the forecast is the mean of four models: ICON (German weather service DWD), ECMWF IFS, GFS (NOAA) and Météo-France. Single models are sometimes far off for a day, their mean less often. Radiation, sunshine and temperature are averaged before the yield is calculated. All four models are available worldwide and come in the same request as before. For days that not all of them reach (Météo-France about 4 days ahead, ICON about 7) the remaining ones are averaged; with fewer than two, Open-Meteo's own choice (`best_match`) is used, and the same happens when Open-Meteo refuses the request. After the update the stored forecasts of the training days and the irradiance of the learned hours are fetched once for the new models; your yields and training days stay.
+
 ## How the Hourly Forecast Works
 
-1. Open-Meteo provides the global, direct and diffuse irradiance for every hour. The integration computes the irradiance on your panels from them.
+1. Open-Meteo provides the global, direct and diffuse irradiance for every hour (mean of the weather models). The integration computes the irradiance on your panels from them.
    - **Orientation is detected automatically.** Once a day the integration tries tilts from 0–70° and directions from east over south to west and keeps the one whose daily shape fits your own hourly yields of the last 60 days best. Shade shifts the result: a roof with shade in the afternoon is detected as facing further east. That is intended, it is the orientation your system *behaves* like. With fewer than 10 days of usable data, or when no orientation fits clearly better, the horizontal irradiance is used.
    - **Tilt and azimuth** in the options (gear icon) are optional and override the detection.
    - The `Power Now` sensor shows the orientation in use (`orientation_source`: detected, manual or horizontal; `tilt`, `azimuth`).
@@ -161,7 +163,7 @@ A time missed during a restart is taken at the next update inside its window, wi
 
 ## Data Sources
 
-- **Weather forecast**: [Open-Meteo](https://open-meteo.com/) – free, no API key required (about 25–30 requests per day, updated hourly)
+- **Weather forecast**: [Open-Meteo](https://open-meteo.com/) – free for non-commercial use, no API key required (about 25–30 requests per day, updated hourly). Weather data by Open-Meteo.com, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 - **Solar production**: Your HA recorder / Energy Dashboard (local data, no cloud)
 
 ## History

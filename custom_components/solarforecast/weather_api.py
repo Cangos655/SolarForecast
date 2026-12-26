@@ -10,12 +10,16 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from .const import (
-    ARCHIVE_LOOKBACK_DAYS,
+    FALLBACK_MODEL,
     FORECAST_DAYS,
+    FORECAST_MODELS,
+    MIN_FORECAST_MODELS,
     OPEN_METEO_ARCHIVE_URL,
     OPEN_METEO_FORECAST_URL,
     OPEN_METEO_GEOCODING_URL,
     OPEN_METEO_HISTORICAL_FORECAST_URL,
+    SOURCE_MEAN,
+    SOURCE_SINGLE,
 )
 from .hourly import Irradiance, hours_from_open_meteo
 from .ml_engine import ForecastDay
@@ -32,6 +36,93 @@ _DAILY_PARAMS = ",".join([
     "sunrise",
     "sunset",
 ])
+
+
+_MODELS_PARAM = ",".join((*FORECAST_MODELS, FALLBACK_MODEL))
+
+# Daily values that are averaged. Weather code, sunrise, sunset and daylight
+# cannot be averaged or are the same everywhere; they come from one model.
+_DAILY_MEAN = ("shortwave_radiation_sum", "sunshine_duration", "temperature_2m_max", "temperature_2m_min")
+_HOURLY_MEAN = ("shortwave_radiation", "direct_normal_irradiance", "diffuse_radiation")
+
+
+def _merge_block(block: dict[str, Any], averaged: tuple[str, ...]) -> tuple[dict[str, Any], list[str]]:
+    """Merge the per-model columns of one block, returns it and the sources.
+
+    A model counts for a day (or hour) only when it has all averaged values,
+    so they always come from the same models. Models reach differently far
+    into the future, therefore this is decided for every row.
+    """
+    models = (*FORECAST_MODELS, FALLBACK_MODEL)
+    times = block.get("time") or []
+    columns = {
+        m: {key[: -len(m) - 1]: values for key, values in block.items() if key.endswith(f"_{m}")}
+        for m in models
+    }
+
+    def value(model: str, name: str, row: int) -> Any:
+        values = columns[model].get(name) or []
+        return values[row] if row < len(values) else None
+
+    merged: dict[str, Any] = {"time": times}
+    names = dict.fromkeys(name for m in models for name in columns[m])
+    for name in names:
+        merged[name] = [None] * len(times)
+
+    sources = []
+    for row in range(len(times)):
+        complete = [m for m in models if all(value(m, name, row) is not None for name in averaged)]
+        members = [m for m in complete if m != FALLBACK_MODEL]
+        enough = len(members) >= MIN_FORECAST_MODELS
+        if not enough:
+            members = [FALLBACK_MODEL] if FALLBACK_MODEL in complete else members
+        sources.append(SOURCE_MEAN if enough else SOURCE_SINGLE)
+        for name in names:
+            if name in averaged:
+                if members:
+                    merged[name][row] = sum(value(m, name, row) for m in members) / len(members)
+            else:
+                order = (FALLBACK_MODEL, *FORECAST_MODELS)
+                merged[name][row] = next((v for m in order if (v := value(m, name, row)) is not None), None)
+    return merged, sources
+
+
+def merge_models(data: dict[str, Any]) -> dict[str, Any]:
+    """Turn a response with several weather models into one with their mean.
+
+    Open-Meteo appends the model to every column (``sunrise_gfs_seamless``).
+    A response without such columns is returned unchanged.
+    """
+    result = dict(data)
+    for name, averaged in (("daily", _DAILY_MEAN), ("hourly", _HOURLY_MEAN)):
+        block = data.get(name) or {}
+        if any(key.endswith(f"_{m}") for key in block for m in (*FORECAST_MODELS, FALLBACK_MODEL)):
+            result[name], sources = _merge_block(block, averaged)
+            if name == "daily":
+                result[name]["source"] = sources
+    return result
+
+
+async def _get_forecast(
+    session: aiohttp.ClientSession, url: str, params: dict[str, Any], timeout: int
+) -> dict[str, Any]:
+    """Request a forecast as the mean of FORECAST_MODELS.
+
+    Should Open-Meteo refuse the request, for example because it renamed a
+    model, the same request without models delivers a single model.
+    """
+    limit = aiohttp.ClientTimeout(total=timeout)
+    try:
+        async with session.get(url, params={**params, "models": _MODELS_PARAM}, timeout=limit) as resp:
+            resp.raise_for_status()
+            return merge_models(await resp.json())
+    except aiohttp.ClientResponseError as exc:
+        if exc.status == 429:  # too many requests: a second one would not help
+            raise
+        _LOGGER.warning("Open-Meteo refused the request for several weather models (%s), using one", exc.status)
+    async with session.get(url, params=params, timeout=limit) as resp:
+        resp.raise_for_status()
+        return await resp.json()
 
 
 def _unix_to_local(value: Any, tz: ZoneInfo | None, fmt: str) -> Any:
@@ -60,6 +151,7 @@ def _parse_day(daily: dict[str, Any], index: int, tz: ZoneInfo | None = None) ->
         "daylight_duration": daylight_s / 3600,   # seconds → hours
         "sunrise": _unix_to_local((daily.get("sunrise") or [None])[index], tz, "%Y-%m-%dT%H:%M"),
         "sunset": _unix_to_local((daily.get("sunset") or [None])[index], tz, "%Y-%m-%dT%H:%M"),
+        "source": daily["source"][index] if daily.get("source") else SOURCE_SINGLE,
     }
 
 
@@ -84,7 +176,8 @@ async def fetch_forecast(
 ) -> dict[str, Any]:
     """Fetch current forecast (8 days) + yesterday from Open-Meteo.
 
-    Daily values and the hourly irradiance come in one request.
+    Daily values and the hourly irradiance come in one request, as the mean
+    of several weather models.
 
     Returns:
         {
@@ -105,10 +198,7 @@ async def fetch_forecast(
         "forecast_days": FORECAST_DAYS,
     }
 
-    async with session.get(OPEN_METEO_FORECAST_URL, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-
+    data = await _get_forecast(session, OPEN_METEO_FORECAST_URL, params, 15)
     return parse_forecast_response(data)
 
 
@@ -157,11 +247,7 @@ async def fetch_hourly_history(
         "timeformat": "unixtime",
     }
     try:
-        async with session.get(
-            OPEN_METEO_HISTORICAL_FORECAST_URL, params=params, timeout=aiohttp.ClientTimeout(total=20)
-        ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
+        data = await _get_forecast(session, OPEN_METEO_HISTORICAL_FORECAST_URL, params, 30)
     except Exception as exc:  # noqa: BLE001 - learning is best effort
         _LOGGER.warning("Could not fetch hourly history %s–%s: %s", start_date, end_date, exc)
         return {}
@@ -223,9 +309,12 @@ async def fetch_historical_range(
     }
 
     try:
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
+        if url == OPEN_METEO_HISTORICAL_FORECAST_URL:
+            data = await _get_forecast(session, url, params, 30)
+        else:
+            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                resp.raise_for_status()
+                data = await resp.json()
 
         daily = data.get("daily", {})
         times = daily.get("time", [])

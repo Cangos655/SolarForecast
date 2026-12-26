@@ -26,6 +26,7 @@ from .const import (
     MAX_HISTORY,
     MAX_OPTICAL_INDEX,
     MAX_PER_BUCKET,
+    SOURCE_SINGLE,
     STC_REFERENCE_TEMP,
     WEIGHT_NEWEST,
     WEIGHT_OLDEST,
@@ -45,6 +46,7 @@ class TrainingEntry(TypedDict):
     # Radiation forecast for this day and its bucket (see correction.py)
     forecast_radiation: NotRequired[float]
     forecast_bucket: NotRequired[str]
+    forecast_source: NotRequired[str]  # SOURCE_MEAN or SOURCE_SINGLE
 
 
 class ForecastDay(TypedDict):
@@ -54,6 +56,7 @@ class ForecastDay(TypedDict):
     sunshine_duration: float  # hours
     daylight_duration: float  # hours
     weather_code: int
+    source: NotRequired[str]  # forecasts only: SOURCE_MEAN or SOURCE_SINGLE
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +241,7 @@ def save_training_entry(
             forecast.get("sunshine_duration", 0),
             forecast.get("daylight_duration", 1),
         )
+        new_entry["forecast_source"] = forecast.get("source", SOURCE_SINGLE)
     updated.append(new_entry)
 
     # Auto-fill other buckets on very first real entry

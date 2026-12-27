@@ -70,7 +70,16 @@ SOURCE_SINGLE = "single"
 FORECAST_DAYS = 8
 ARCHIVE_LOOKBACK_DAYS = 30
 MIN_YIELD_KWH = 0.5   # Minimum daily yield to accept as a valid training entry
-MAX_OPTICAL_INDEX = 4.0  # Physical sanity limit – values above this indicate a wrong sensor
+
+# Upper limit of the optical index: a day above it is not learned, because the
+# yield is likely wrong (wrong sensor, or several days reported as one). The
+# index grows with the size of the system, so the limit is a multiple of the
+# system's own median. On 312 real days no valid day was above 1.9 times the
+# median of the last 10 or 30 days; three days reported as one mostly are.
+INDEX_LIMIT_FACTOR = 2.0
+INDEX_LIMIT_MIN_DAYS = 5    # fewer days: MIN_INDEX_LIMIT; skipped days are checked again later
+MIN_INDEX_LIMIT = 4.0       # never stricter than this
+MAX_INDEX_LIMIT = 100.0     # about 100 kWp in winter; above it the sensor is wrong
 
 # Radiation correction (correction.py): measured / forecast radiation per bucket
 RATIO_MIN_DAYS = 5          # fewer days in a bucket: no correction (1.0)

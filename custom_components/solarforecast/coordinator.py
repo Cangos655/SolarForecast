@@ -60,6 +60,7 @@ from .ml_engine import (
     calculate_expected_yield,
     get_bucket,
     get_model_accuracy,
+    get_training_index_limit,
     save_training_entry,
 )
 from .weather_api import fetch_forecast, fetch_historical_range, fetch_hourly_history
@@ -609,6 +610,13 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
         weather_by_date = {w["date"]: w for w in weather_days}
         forecast_by_date = await self._forecasts_for([d for d in new_dates if d in weather_by_date])
 
+        max_index = get_training_index_limit(
+            self._history,
+            {d: daily_yields[d] for d in new_dates},
+            weather_by_date,
+            self._temp_coefficient,
+            self._cell_temp_offset,
+        )
         changed = False
         for date_str in new_dates:
             weather = weather_by_date.get(date_str)
@@ -624,6 +632,7 @@ class SolarForecastCoordinator(DataUpdateCoordinator):
                 self._temp_coefficient,
                 self._cell_temp_offset,
                 forecast_by_date.get(date_str),
+                max_index,
             )
             _LOGGER.info("Auto-trained: %s → %.2f kWh (%s)", date_str, yield_kwh, weather.get("bucket", "?"))
             changed = True

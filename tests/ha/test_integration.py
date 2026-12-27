@@ -674,3 +674,64 @@ async def test_models_refused_falls_back_to_one(recorder_mock, enable_custom_int
     assert asked == [True, False]
     assert len(result["forecast"]) == 8
     assert result["forecast"][0]["source"] == "single"
+
+
+async def test_large_system_learns_its_days(recorder_mock, enable_custom_integrations, hass: HomeAssistant, no_frontend, aioclient_mock, caplog):
+    """A large system is above index 4 every day; only the odd day is skipped."""
+    from homeassistant.components.recorder.models import StatisticMeanType, StatisticMetaData
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    midnight = dt_util.utcnow().astimezone(BERLIN).replace(hour=0, minute=0, second=0, microsecond=0)
+    odd_day = (midnight - timedelta(days=3)).date()
+
+    # 24 kWh a day at 4 MJ/m²: index about 5.8. One day reports three times as much.
+    rows, total = [], 0.0
+    t = midnight - timedelta(days=9)
+    while t < midnight:
+        if 8 <= t.hour < 16:
+            total += 9.0 if t.date() == odd_day else 3.0
+        rows.append({"start": t.astimezone(timezone.utc), "state": total, "sum": total})
+        t += timedelta(hours=1)
+    metadata = StatisticMetaData(
+        has_sum=True, mean_type=StatisticMeanType.NONE, name=None, source="recorder",
+        statistic_id="sensor.pv", unit_of_measurement="kWh", unit_class="energy",
+    )
+    async_import_statistics(hass, metadata, rows)
+    await async_wait_recording_done(hass)
+
+    dates = [(midnight - timedelta(days=i)).date().isoformat() for i in range(12, -1, -1)]
+    n = len(dates)
+    weather = {
+        "time": dates,
+        "weather_code": [0] * n,
+        "shortwave_radiation_sum": [4.0] * n,
+        "temperature_2m_max": [8] * n,
+        "temperature_2m_min": [4] * n,
+        "sunshine_duration": [25000] * n,
+        "daylight_duration": [28000] * n,
+        "sunrise": [f"{d}T08:30" for d in dates],
+        "sunset": [f"{d}T16:30" for d in dates],
+    }
+    aioclient_mock.get("https://archive-api.open-meteo.com/v1/archive", json={"daily": weather})
+    aioclient_mock.get(
+        "https://historical-forecast-api.open-meteo.com/v1/forecast", json={"hourly": {}, "daily": weather}
+    )
+    aioclient_mock.get("https://api.open-meteo.com/v1/forecast", json=_forecast_payload())
+    hass.states.async_set(
+        "sensor.pv", str(total), {"device_class": "energy", "state_class": "total_increasing", "unit_of_measurement": "kWh"}
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=3, title="Home",
+        data={"latitude": 51.0, "longitude": 6.9, "solar_sensor": "sensor.pv", "location_name": "Home"},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    real = [e for e in hass.data[DOMAIN][entry.entry_id].history if not e.get("is_auto_fill")]
+    assert len(real) >= 6
+    assert all(e["optical_index"] > 4 for e in real)
+    assert odd_day.isoformat() not in {e["date"] for e in real}
+    assert f"Skipping {odd_day.isoformat()}" in caplog.text

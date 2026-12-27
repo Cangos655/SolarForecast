@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, timedelta
+from statistics import median
 from typing import NotRequired, TypedDict
 
 from .const import (
@@ -23,9 +24,12 @@ from .const import (
     BUCKET_SUNNY_THRESHOLD,
     DEFAULT_CELL_TEMP_OFFSET,
     DEFAULT_TEMP_COEFFICIENT,
+    INDEX_LIMIT_FACTOR,
+    INDEX_LIMIT_MIN_DAYS,
     MAX_HISTORY,
-    MAX_OPTICAL_INDEX,
+    MAX_INDEX_LIMIT,
     MAX_PER_BUCKET,
+    MIN_INDEX_LIMIT,
     SOURCE_SINGLE,
     STC_REFERENCE_TEMP,
     WEIGHT_NEWEST,
@@ -179,6 +183,51 @@ def calculate_expected_yield(
 # Training: save a new daily entry
 # ---------------------------------------------------------------------------
 
+def get_optical_index(
+    yield_kwh: float,
+    weather_day: ForecastDay,
+    temp_coefficient: float = DEFAULT_TEMP_COEFFICIENT,
+    cell_temp_offset: float = DEFAULT_CELL_TEMP_OFFSET,
+) -> float | None:
+    """Yield per radiation without the temperature effect, None without radiation."""
+    radiation = weather_day.get("radiation_sum") or 0
+    if radiation <= 0:
+        return None
+    temp_penalty = get_temp_penalty(weather_day.get("temp_max", 20), temp_coefficient, cell_temp_offset)
+    return yield_kwh / radiation / temp_penalty
+
+
+def get_index_limit(indices: list[float]) -> float:
+    """Highest plausible optical index, given the indices of this system."""
+    if len(indices) < INDEX_LIMIT_MIN_DAYS:
+        return MIN_INDEX_LIMIT
+    return min(MAX_INDEX_LIMIT, max(MIN_INDEX_LIMIT, INDEX_LIMIT_FACTOR * median(indices)))
+
+
+def get_training_index_limit(
+    history: list[TrainingEntry],
+    new_yields: dict[str, float],
+    weather_by_date: dict[str, ForecastDay],
+    temp_coefficient: float = DEFAULT_TEMP_COEFFICIENT,
+    cell_temp_offset: float = DEFAULT_CELL_TEMP_OFFSET,
+) -> float:
+    """Index limit from the trained days and the days about to be trained.
+
+    The new days count too: on a large system most of them can be above the
+    limit so far, and the trained days alone would keep it too low.
+    """
+    indices = [
+        e["optical_index"] for e in history
+        if not e.get("is_auto_fill", False) and e["date"] not in new_yields
+    ]
+    for date_str, yield_kwh in new_yields.items():
+        if weather := weather_by_date.get(date_str):
+            index = get_optical_index(yield_kwh, weather, temp_coefficient, cell_temp_offset)
+            if index is not None:
+                indices.append(index)
+    return get_index_limit(indices)
+
+
 def save_training_entry(
     date_str: str,
     yield_kwh: float,
@@ -187,18 +236,21 @@ def save_training_entry(
     temp_coefficient: float = DEFAULT_TEMP_COEFFICIENT,
     cell_temp_offset: float = DEFAULT_CELL_TEMP_OFFSET,
     forecast: ForecastDay | None = None,
+    max_index: float = MIN_INDEX_LIMIT,
 ) -> list[TrainingEntry]:
     """Add a real yield observation to the training history.
 
     ``forecast`` is what was forecast for that day (radiation and bucket);
     it is kept with the entry for the radiation correction (correction.py).
+    A day with an optical index above ``max_index`` is not learned.
 
     Removes any existing entry for the same date, applies auto-fill for
     untrained buckets on the first ever entry, and enforces per-bucket caps.
     Returns the updated history list.
     """
     radiation = weather_day.get("radiation_sum", 0)
-    if radiation <= 0:
+    optical_index = get_optical_index(yield_kwh, weather_day, temp_coefficient, cell_temp_offset)
+    if optical_index is None:
         _LOGGER.warning("Cannot train: radiation is 0 for %s", date_str)
         return history
 
@@ -209,20 +261,12 @@ def save_training_entry(
         weather_day.get("sunshine_duration", 0),
         weather_day.get("daylight_duration", 1),
     )
-    temp_penalty = get_temp_penalty(
-        weather_day.get("temp_max", 20),
-        temp_coefficient,
-        cell_temp_offset,
-    )
 
-    raw_index = yield_kwh / radiation
-    optical_index = raw_index / temp_penalty if temp_penalty > 0 else raw_index
-
-    if optical_index > MAX_OPTICAL_INDEX:
+    if optical_index > max_index:
         _LOGGER.warning(
             "Skipping %s: optical_index %.2f > %.1f – sensor data likely invalid "
             "(wrong sensor configured or multi-day statistics gap)",
-            date_str, optical_index, MAX_OPTICAL_INDEX,
+            date_str, optical_index, max_index,
         )
         return history
 

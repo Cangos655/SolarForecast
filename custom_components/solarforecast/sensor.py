@@ -135,9 +135,9 @@ class SolarForecastForecastSensor(SolarForecastBaseSensor):
             "hourly": _hourly_for_day(self.coordinator.data, day.get("date")),
             "date": day.get("date"),
             "weather_code": day.get("weather_code"),
-            "radiation_mj_m2": day.get("radiation_sum"),
-            "temp_max_c": day.get("temp_max"),
-            "temp_min_c": day.get("temp_min"),
+            "radiation_mj_m2": _rounded(day.get("radiation_sum"), 2),
+            "temp_max_c": _rounded(day.get("temp_max")),
+            "temp_min_c": _rounded(day.get("temp_min")),
             "condition": day.get("condition"),
             "sunshine_hours": round(day.get("sunshine_duration", 0), 1),
             "daylight_hours": round(day.get("daylight_duration", 0), 1),
@@ -217,6 +217,11 @@ class SolarForecastConditionSensor(SolarForecastBaseSensor):
 # ---------------------------------------------------------------------------
 # Hourly sensors
 # ---------------------------------------------------------------------------
+
+def _rounded(value: float | None, digits: int = 1) -> float | None:
+    """The mean of several weather models has many decimals; show only a few."""
+    return None if value is None else round(value, digits)
+
 
 def _tz(data: dict[str, Any] | None) -> ZoneInfo:
     return ZoneInfo((data or {}).get("timezone") or "UTC")

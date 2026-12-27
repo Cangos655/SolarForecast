@@ -8,7 +8,7 @@
  *   title: "My Solar Forecast"         (optional)
  */
 
-const CARD_VERSION = "1.3.0";
+const CARD_VERSION = "1.4.1";
 
 const WEATHER_ICONS = {
   0: "☀️", 1: "🌤", 2: "⛅", 3: "☁️",
@@ -48,6 +48,12 @@ const CONDITION_ICONS = {
   mixed: "⛅",
   overcast: "☁️",
 };
+
+// One decimal at most: the mean of several weather models has many
+function formatTemp(value) {
+  const number = Number(value);
+  return value == null || Number.isNaN(number) ? "—" : String(Math.round(number * 10) / 10);
+}
 
 function getWeatherIcon(code, condition) {
   if ((code === undefined || code === null || code <= 3) && CONDITION_ICONS[condition]) {
@@ -357,7 +363,7 @@ class SolarForecastCard extends HTMLElement {
         <div class="forecast-day-label">${shortWeekday(f.date)}</div>
         <div class="forecast-day-icon">${getWeatherIcon(f.weather_code, f.condition)}</div>
         <div class="forecast-day-kwh">${f.kwh.toFixed(1)}</div>
-        ${f.temp_min != null || f.temp_max != null ? `<div class="forecast-day-temp">${f.temp_min ?? "—"}° / ${f.temp_max ?? "—"}°</div>` : ""}
+        ${f.temp_min != null || f.temp_max != null ? `<div class="forecast-day-temp">${formatTemp(f.temp_min)}° / ${formatTemp(f.temp_max)}°</div>` : ""}
       </div>
     `).join("");
 
@@ -383,7 +389,7 @@ class SolarForecastCard extends HTMLElement {
             </div>
             <div class="weather-icon">${getWeatherIcon(today.weather_code, today.condition)}</div>
             <div class="today-details">
-              ${today.temp_max != null || today.temp_min != null ? `🌡 ${today.temp_min ?? "—"}° / ${today.temp_max ?? "—"}°C` : ""}
+              ${today.temp_max != null || today.temp_min != null ? `🌡 ${formatTemp(today.temp_min)}° / ${formatTemp(today.temp_max)}°C` : ""}
             </div>
           </div>
         </div>

@@ -141,12 +141,14 @@ def _parse_day(daily: dict[str, Any], index: int, tz: ZoneInfo | None = None) ->
     """
     sunshine_s = daily.get("sunshine_duration", [0])[index] or 0
     daylight_s = daily.get("daylight_duration", [1])[index] or 1
+    temp_max = daily.get("temperature_2m_max", [None] * (index + 1))[index]
+    temp_min = daily.get("temperature_2m_min", [None] * (index + 1))[index]
     return {
         "date": _unix_to_local(daily["time"][index], tz, "%Y-%m-%d"),
         "weather_code": daily.get("weather_code", [0])[index] or 0,
         "radiation_sum": daily.get("shortwave_radiation_sum", [0])[index] or 0.0,
-        "temp_max": daily.get("temperature_2m_max", [20])[index] or 20.0,
-        "temp_min": daily.get("temperature_2m_min", [10])[index] or 10.0,
+        "temp_max": 20.0 if temp_max is None else temp_max,
+        "temp_min": 10.0 if temp_min is None else temp_min,
         "sunshine_duration": sunshine_s / 3600,   # seconds → hours
         "daylight_duration": daylight_s / 3600,   # seconds → hours
         "sunrise": _unix_to_local((daily.get("sunrise") or [None])[index], tz, "%Y-%m-%dT%H:%M"),

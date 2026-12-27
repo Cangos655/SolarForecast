@@ -71,6 +71,13 @@ class MeanTest(unittest.TestCase):
         self.assertEqual(weather_api.merge_models(data), data)
         self.assertEqual(weather_api._parse_day({"time": ["2026-12-26"]}, 0)["source"], "single")
 
+    def test_zero_degrees_stay_zero(self):
+        block = daily(dict(zip(M, ([1, 1],) * 5)))
+        for m in M:
+            block[f"temperature_2m_max_{m}"] = block[f"temperature_2m_min_{m}"] = [0.0, 0.0]
+        day = forecast(block)["forecast"][0]
+        self.assertEqual((day["temp_max"], day["temp_min"]), (0.0, 0.0))
+
     def test_hours(self):
         hours = {"time": [3600, 7200]}
         for m, g in zip(M, ([100, 100], [200, 300], [None, None], [None, None], [900, 900])):

@@ -120,6 +120,13 @@ async def test_setup_sensors_and_energy(recorder_mock, enable_custom_integration
         assert states[matches[0]].state not in ("unavailable",), matches[0]
     today_sensor = [s for e, s in states.items() if e.endswith("solar_forecast_today")][0]
     assert today_sensor.attributes["hourly"]
+
+    # The mean of several models has many decimals, the attributes have few
+    coordinator.data["forecasts"][0].update(temp_max=8.924999999999999, temp_min=5.175, radiation_sum=3.14159)
+    coordinator.async_update_listeners()
+    attributes = hass.states.get(today_sensor.entity_id).attributes
+    assert (attributes["temp_max_c"], attributes["temp_min_c"], attributes["radiation_mj_m2"]) == (8.9, 5.2, 3.14)
+
     peak = [s for e, s in states.items() if e.endswith("peak_time_tomorrow")][0]
     assert datetime.fromisoformat(peak.state).astimezone(BERLIN).hour in ((11, 12) if tilted else (12,))
 
